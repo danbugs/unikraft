@@ -55,6 +55,8 @@
  * Defined in lib/hostfs.
  */
 extern void hostfs_resume(void);
+/* Drop the read cache: the mounts it was read from may be others now. */
+extern void hostfs_cache_reset(void);
 extern void hostfs_resume_list(const char *mounts, __sz mounts_len);
 #endif /* CONFIG_LIBHOSTFS */
 
@@ -1916,6 +1918,13 @@ static void hl_resume(void)
 
 	hl_async_init();
 	hl_restores++;
+#ifdef CONFIG_LIBHOSTFS
+	/* Before the mounts are reconciled.  The host has the cache dropped
+	 * before it takes a snapshot, so this finds something only in a
+	 * snapshot taken by a host that did not.
+	 */
+	hostfs_cache_reset();
+#endif /* CONFIG_LIBHOSTFS */
 #if CONFIG_LIBUKRANDOM
 	rc = uk_random_reseed();
 	if (unlikely(rc))

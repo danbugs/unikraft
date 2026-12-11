@@ -58,7 +58,21 @@
 /* Every hostfs mount, in mount order. */
 static UK_LIST_HEAD(hostfs_mnts);
 
-struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, int immediate)
+/* What the host's options for the mount say of it.  Only a mount whose
+ * host answers at once is cached, and only a read-only one, whatever the
+ * host asks for: the cache is never told of a write (see hostfs_cache.c),
+ * so there must be none through the mount.
+ */
+static void hostfs_mnt_opts(struct hostfs_mnt *m, const char *opts)
+{
+	m->immediate = hostfs_opt(opts, HOSTFS_OPT_IMMEDIATE);
+	m->cache = m->immediate && (m->mp->m_flags & MNT_RDONLY) &&
+		   hostfs_opt(opts, HOSTFS_OPT_CACHE);
+	if (m->cache)
+		hostfs_cache_init();
+}
+
+struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, const char *opts)
 {
 	struct hostfs_mnt *m;
 
@@ -75,7 +89,7 @@ struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, int immediate)
 	m->idx = idx;
 	m->stale_rc = 0;
 	m->dead = 0;
-	m->immediate = immediate;
+	hostfs_mnt_opts(m, opts);
 	uk_list_add_tail(&m->list, &hostfs_mnts);
 	return m;
 }
@@ -88,6 +102,9 @@ void hostfs_mnt_del(struct mount *mp)
 		if (m->mp != mp)
 			continue;
 		uk_list_del(&m->list);
+		/* Which of the pieces held are of its files is not kept. */
+		if (m->cache)
+			hostfs_cache_reset();
 		free(m);
 		return;
 	}
@@ -258,7 +275,7 @@ void hostfs_resume_list(const char *mounts, __sz mounts_len)
 				 * no call is in flight here: it can follow
 				 * the new host where the mount stands.
 				 */
-				m->immediate = hostfs_opt_immediate(w->opts);
+				hostfs_mnt_opts(m, w->opts);
 				w->satisfied = 1;
 				continue;
 			}

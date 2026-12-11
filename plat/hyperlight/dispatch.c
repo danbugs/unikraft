@@ -52,6 +52,11 @@
 #include <hyperlight/time.h>
 #include <hyperlight/transport.h>
 
+#ifdef CONFIG_LIBHOSTFS
+/* Drop what hostfs cached of the host's files.  Defined in lib/hostfs. */
+extern void hostfs_cache_reset(void);
+#endif /* CONFIG_LIBHOSTFS */
+
 /* Correlation ID of the guest function call in flight, 0 if none. */
 static __u32 g_call_cid;
 
@@ -335,6 +340,22 @@ hyperlight_dispatch_inner(void)
 		hyperlight_dispatch_push_refused_result();
 		return;
 	}
+
+#ifdef CONFIG_LIBHOSTFS
+	/*
+	 * The host is about to take a snapshot, which keeps a copy of every
+	 * page the guest has mapped: free what hostfs cached of the host's
+	 * files first, so that their contents are neither stored in the
+	 * snapshot nor read from it by the guests restored from it, whatever
+	 * the files then hold.  No guest thread runs for this, and no host
+	 * call is made.
+	 */
+	if (hl_pc_name_is(&call, "hostfs_cache_drop")) {
+		hostfs_cache_reset();
+		hyperlight_dispatch_push_empty_result();
+		return;
+	}
+#endif /* CONFIG_LIBHOSTFS */
 
 	/*
 	 * Bring the environment up to date ahead of a named call: after a

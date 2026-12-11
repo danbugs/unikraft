@@ -126,22 +126,25 @@ static int hostfs_call_vecbytes(const struct hostfs_node *np, const char *name,
 
 /* A successful fs_stat reply: status, size, mode, is_dir, is_file, then
  * the access, modification and status change times, each as 8 bytes of
- * seconds and 4 of nanoseconds.
+ * seconds and 4 of nanoseconds, then whether the host can tell which file
+ * this is, and the two numbers by which it does.  It does not tell for a
+ * file it would not have the read cache keep yet (see hostfs_cache.c).
  */
 #define HOST_STAT_TIMES 18
-#define HOST_STAT_LEN (HOST_STAT_TIMES + 3 * 12)
+#define HOST_STAT_IDENT (HOST_STAT_TIMES + 3 * 12)
+#define HOST_STAT_LEN (HOST_STAT_IDENT + 1 + 16)
 
 /*
  * Call fs_stat(np's mount, path) and decode the packed result.
  *
  * Returns 0 on success, positive errno on failure.
- * On success fills size, mode, is_dir, is_file, and @times (access,
- * modification, status change) when it is not NULL.
+ * On success fills size, mode, is_dir, is_file, @times (access,
+ * modification, status change) and @stamp, each when it is not NULL.
  */
 static int host_stat(const struct hostfs_node *np, const char *path,
 		     uint64_t *size,
 		     uint32_t *mode, int *is_dir, int *is_file,
-		     struct timespec *times)
+		     struct timespec *times, struct hostfs_stamp *stamp)
 {
 	struct hl_param p[2];
 	__u8 buf[HOST_STAT_LEN];
@@ -182,8 +185,34 @@ static int host_stat(const struct hostfs_node *np, const char *path,
 		times[i].tv_sec = (time_t)le_get(t, 8);
 		times[i].tv_nsec = (long)le_get(t + 8, 4);
 	}
+	if (stamp) {
+		const __u8 *t = &buf[HOST_STAT_TIMES + 12];
+
+		stamp->ident = buf[HOST_STAT_IDENT];
+		stamp->dev = le_get(&buf[HOST_STAT_IDENT + 1], 8);
+		stamp->ino = le_get(&buf[HOST_STAT_IDENT + 9], 8);
+		stamp->size = le_get(&buf[4], 8);
+		stamp->mtime.tv_sec = (time_t)le_get(t, 8);
+		stamp->mtime.tv_nsec = (long)le_get(t + 8, 4);
+		stamp->ctime.tv_sec = (time_t)le_get(t + 12, 8);
+		stamp->ctime.tv_nsec = (long)le_get(t + 20, 4);
+	}
 
 	return 0;
+}
+
+/* Ask the host which file np's path names now, and what it says of it,
+ * for the read cache: at an open, and before a read when the path may
+ * name another file than the node took it for.
+ */
+static void hostfs_revalidate(struct hostfs_node *np)
+{
+	struct hostfs_stamp stamp;
+
+	if (host_stat(np, np->hf_path, NULL, NULL, NULL, NULL, NULL, &stamp))
+		hostfs_cache_unknown(np);
+	else
+		hostfs_cache_check(np, &stamp);
 }
 
 /* ── lookup ───────────────────────────────────────────────────────── */
@@ -198,6 +227,7 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	uint64_t size = 0;
 	uint32_t mode = 0;
 	int is_dir = 0, is_file = 0;
+	struct hostfs_stamp stamp;
 	int err;
 
 	if (hostfs_stale(dnp))
@@ -208,7 +238,7 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 		return err;
 
 	err = host_stat(dnp, path, &size, &mode,
-			&is_dir, &is_file, NULL);
+			&is_dir, &is_file, NULL, &stamp);
 	if (err)
 		return err;
 
@@ -220,6 +250,14 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	np->hf_type = is_dir ? VDIR : VREG;
 	np->hf_mount_idx = dnp->hf_mount_idx;
 	np->hf_mnt = dnp->hf_mnt;
+	/* The file's cached pieces are checked against what the host just
+	 * said, at no call of its own; the open this lookup may be for
+	 * need not ask again (hostfs_open()).
+	 */
+	np->hf_serial = 0;
+	hostfs_cache_check(np, &stamp);
+	np->hf_checked = 1;
+	np->hf_next = 0;
 
 	/* Allocate a vnode via the VFS layer. Use a monotonic counter
 	 * as inode number since hostfs has no real inodes. */
@@ -305,6 +343,30 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 	if (hostfs_stale(np))
 		return ESTALE;
 
+	/* What the cache holds, or fetches for a small read, is copied from
+	 * it.  The host serves the rest: a mount that is not cached, a large
+	 * read of what is not held, and a read the cache has no memory for.
+	 */
+	if (hostfs_cached(np) && !hostfs_cache_busy) {
+		const __sz asked = uio->uio_resid;
+		int done;
+
+		if (hostfs_cache_behind(np))
+			hostfs_revalidate(np);
+		done = hostfs_cache_read(np, uio);
+
+		/* A copy is no scheduling point, and a thread that only
+		 * reads cached files makes no call that would be one: it
+		 * owes the others their turn as after a call answered at
+		 * once (see hostfs_call_int()).
+		 */
+		if ((__sz)uio->uio_resid != asked)
+			hl_hcall_yield_at_exit();
+		np->hf_next = (__u64)uio->uio_offset;
+		if (done)
+			return 0;
+	}
+
 	HOSTFS_IO_BUFFER(buf);
 	while (uio->uio_resid > 0) {
 		size_t want = (size_t)uio->uio_resid;
@@ -374,6 +436,7 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 			break; /* EOF (short read) */
 	}
 
+	np->hf_next = (__u64)uio->uio_offset;
 	return 0;
 }
 
@@ -550,7 +613,7 @@ hostfs_getattr(struct vnode *vp, struct vattr *attr)
 		return ESTALE;
 
 	err = host_stat(np, np->hf_path, &size, &mode,
-			&is_dir, &is_file, times);
+			&is_dir, &is_file, times, NULL);
 	if (err)
 		return err;
 
@@ -923,9 +986,35 @@ hostfs_inactive(struct vnode *vp)
 	return 0;
 }
 
+/* ── open ─────────────────────────────────────────────────────────── */
+
+/*
+ * An open is when a change made to a cached file is noticed (by the host,
+ * another program, or this guest through a writable mount of the same
+ * directory: the cached mount is read-only): the host is asked which file
+ * the path names, its size and its times, and what the cache holds of
+ * that file is dropped if it was read under others.  The lookup that made
+ * the node asked already, for an open of a file that nothing else has
+ * open; an open of one that is costs this one host call.
+ */
+static int
+hostfs_open(struct vfscore_file *fp)
+{
+	struct vnode *vp = fp->f_dentry->d_vnode;
+	struct hostfs_node *np = vp->v_data;
+
+	if (!np || !hostfs_cached(np) || hostfs_stale(np))
+		return 0;
+	if (np->hf_checked) {
+		np->hf_checked = 0;
+		return 0;
+	}
+	hostfs_revalidate(np);
+	return 0;
+}
+
 /* ── Stubs ────────────────────────────────────────────────────────── */
 
-#define hostfs_open      ((vnop_open_t)vfscore_vop_nullop)
 #define hostfs_close     ((vnop_close_t)vfscore_vop_nullop)
 #define hostfs_seek      ((vnop_seek_t)vfscore_vop_nullop)
 #define hostfs_ioctl     ((vnop_ioctl_t)vfscore_vop_einval)
