@@ -294,6 +294,15 @@ static void heap_release(struct uk_alloc *a __unused, void *base,
  */
 static bool heap_can_back(unsigned long pages)
 {
+	unsigned long left = (unsigned long)heap_pages_left();
+
+	if (likely(pages <= left))
+		return true;
+	/* What is only kept (a cache) goes before an allocation is refused.
+	 * Some more than is missing: the page tables come out of it too.
+	 */
+	uk_falloc_reclaim(kernel_vas.pt->fa, pages - left +
+			  CONFIG_LIBUKVMEM_RESERVE_PAGES);
 	return pages <= (unsigned long)heap_pages_left();
 }
 
@@ -305,8 +314,11 @@ static bool heap_reserve_drained(void)
 {
 	const __sz reserve = (__sz)CONFIG_LIBUKVMEM_RESERVE_PAGES
 			     << UK_PAGING_PAGE_SHIFT;
+	struct uk_falloc *fa = kernel_vas.pt->fa;
 
-	return kernel_vas.pt->fa->free_memory < reserve / 2;
+	if (unlikely(fa->free_memory < reserve / 2))
+		uk_falloc_reclaim(fa, CONFIG_LIBUKVMEM_RESERVE_PAGES);
+	return fa->free_memory < reserve / 2;
 }
 
 /* The pages of [@start, @end) without a frame: counted up to one past

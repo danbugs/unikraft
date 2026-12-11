@@ -132,6 +132,20 @@ struct uk_falloc {
 	int (*addmem)(struct uk_falloc *fa, void *metadata, __paddr_t paddr,
 		      unsigned long frames, __vaddr_t dm_off);
 
+	/**
+	 * Asks whoever keeps memory it can do without (a cache) to free
+	 * frames, when the allocator has too few. Optional: __NULL when
+	 * nothing does. Called by uk_falloc_reclaim() from wherever frames
+	 * are taken (a fault, the heap, the paging code), so it may free
+	 * frames and nothing else: no allocation, nothing that waits.
+	 *
+	 * @param fa the instance of the frame allocator
+	 * @param frames the number of frames the caller is short of
+	 *
+	 * @return the number of frames freed, which may be less or more
+	 */
+	unsigned long (*reclaim)(struct uk_falloc *fa, unsigned long frames);
+
 	/** The amount of free memory managed by the allocator in bytes */
 	__sz free_memory;
 
@@ -169,11 +183,27 @@ static inline int _uk_falloc_init_stats(struct uk_falloc *fa __unused)
 		(_fa)->falloc_from_range = (_falloc_from_range_f);	\
 		(_fa)->ffree  = (_ffree_f);				\
 		(_fa)->addmem = (_addmem_f);				\
+		(_fa)->reclaim = __NULL;				\
 		(_fa)->free_memory = 0;					\
 		(_fa)->total_memory = 0;				\
 		_rc = _uk_falloc_init_stats(_fa);			\
 		_rc;							\
 	})
+
+/**
+ * Has memory that is kept but not needed freed, if there is any (see
+ * uk_falloc.reclaim), before a request for frames is refused
+ *
+ * @param fa the frame allocator that is short
+ * @param frames the number of frames it is short of
+ *
+ * @return the number of frames freed
+ */
+static inline unsigned long uk_falloc_reclaim(struct uk_falloc *fa,
+					      unsigned long frames)
+{
+	return fa->reclaim ? fa->reclaim(fa, frames) : 0;
+}
 
 /**
  * Allocates physical memory

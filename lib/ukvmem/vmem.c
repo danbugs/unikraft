@@ -607,10 +607,17 @@ static int vmem_vma_reserved(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 #if CONFIG_LIBUKVMEM_RESERVE_PAGES
 	struct uk_falloc *fa = vma->vas->pt->fa;
+	const __sz need = fault->len +
+		((__sz)CONFIG_LIBUKVMEM_RESERVE_PAGES << UK_PAGING_PAGE_SHIFT);
 
-	return vma->owner &&
-	       fa->free_memory < fault->len +
-	       ((__sz)CONFIG_LIBUKVMEM_RESERVE_PAGES << UK_PAGING_PAGE_SHIFT) &&
+	if (!vma->owner)
+		return 0;
+	/* What is only kept (a cache) goes before a program is refused */
+	if (fa->free_memory < need)
+		uk_falloc_reclaim(fa, (need - fa->free_memory +
+				       UK_PAGING_PAGE_SIZE - 1) >>
+				      UK_PAGING_PAGE_SHIFT);
+	return fa->free_memory < need &&
 	       (!fault->regs || !vmem_fault_in_kernel(fault->regs));
 #else /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
 	return 0;
