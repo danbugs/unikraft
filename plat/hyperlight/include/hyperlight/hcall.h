@@ -394,6 +394,22 @@ int hl_hcall_vecbytes(const char *func_name,
 		      __u8 *out_buf, __sz buf_sz, __sz *out_len);
 
 /**
+ * As hl_hcall_vecbytes(), for a result that is a fixed header and then
+ * data: the first @a head_len bytes go to @a head and the rest to
+ * @a out_buf, so that the data lands where the caller keeps it, without a
+ * copy to move it past the header.
+ *
+ * @param out_len    Output: number of bytes written to @a out_buf
+ * @return           as hl_hcall_int(); HL_HCALL_BAD_RESULT if the result
+ *                   is shorter than @a head_len, or its rest larger than
+ *                   @a buf_sz
+ */
+int hl_hcall_vecbytes_split(const char *func_name,
+			    const struct hl_param *params, int nparams,
+			    __u8 *head, __sz head_len,
+			    __u8 *out_buf, __sz buf_sz, __sz *out_len);
+
+/**
  * Call a host function that answers either with its result or with the ID
  * of a request it keeps running: a Vec<u8> that is a 0 and the result, or
  * a 2 and the ID (8 bytes, little endian).

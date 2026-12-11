@@ -264,6 +264,8 @@ struct hl_out {
 	__sz cap;
 	__sz len;
 	__u64 pending;	/* hl_take_try(): the request to wait for, or 0 */
+	void *head;	/* hl_take_vecbytes_split(): the result's first bytes */
+	__sz head_len;
 };
 
 static int hl_call(const char *func_name, __u8 ret_type,
@@ -373,6 +375,19 @@ static int hl_take_vecbytes(const struct hl_pc_result *result, struct hl_out *ou
 	return 0;
 }
 
+static int hl_take_vecbytes_split(const struct hl_pc_result *result,
+				  struct hl_out *out)
+{
+	if (result->tag != 9 || result->len < out->head_len ||
+	    result->len - out->head_len > out->cap)
+		return -1;
+	memcpy(out->head, result->data, out->head_len);
+	out->len = result->len - out->head_len;
+	if (out->len)
+		memcpy(out->buf, result->data + out->head_len, out->len);
+	return 0;
+}
+
 /* A reply that is either the result, behind a 0, or a 2 and the ID of the
  * request the host has kept running (see hl_hcall_try()).
  */
@@ -446,6 +461,20 @@ int hl_hcall_vecbytes(const char *func_name,
 	struct hl_out o = { .buf = out_buf, .cap = buf_sz };
 	int rc = hl_call(func_name, HL_RT_VECBYTES, params, nparams,
 			 hl_take_vecbytes, &o);
+
+	*out_len = rc == 0 ? o.len : 0;
+	return rc;
+}
+
+int hl_hcall_vecbytes_split(const char *func_name,
+			    const struct hl_param *params, int nparams,
+			    __u8 *head, __sz head_len,
+			    __u8 *out_buf, __sz buf_sz, __sz *out_len)
+{
+	struct hl_out o = { .buf = out_buf, .cap = buf_sz,
+			    .head = head, .head_len = head_len };
+	int rc = hl_call(func_name, HL_RT_VECBYTES, params, nparams,
+			 hl_take_vecbytes_split, &o);
 
 	*out_len = rc == 0 ? o.len : 0;
 	return rc;
