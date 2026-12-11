@@ -354,6 +354,13 @@ static int hl_falloc_grow(struct uk_falloc *fa, __paddr_t *paddr,
 		*paddr = want;
 		rc = hl_fa_falloc(fa, paddr, frames, flags);
 	}
+	/* Nothing left to grow into: what is only kept (a cache) goes
+	 * before the request is refused
+	 */
+	if (rc == -ENOMEM && uk_falloc_reclaim(fa, frames)) {
+		*paddr = want;
+		rc = hl_fa_falloc(fa, paddr, frames, flags);
+	}
 	return rc;
 }
 
